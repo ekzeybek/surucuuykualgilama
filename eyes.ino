@@ -1,35 +1,34 @@
-// AI-VET Projesi: Sürücü Yorgunluk Tespit Sistemi - Akıllı Uyarı Birimi
-const int buzzerPin = 11;        // Buzzer'ın bağlı olduğu dijital pin 
-unsigned long alarmBaslangic = 0; // Zaman takibi için
-const long maxSure = 3000;       // Alarmın maksimum çalma süresi (3 saniye)
-bool alarmCalıyor = false;
+// AI-SAVES: Sürücü Yorgunluk ve Uyku Tespit Sistemi
+const int buzzerPin = 11;
+const unsigned long alarmDurationMs = 3000;
+unsigned long alarmStartedAt = 0;
+bool alarmActive = false;
+bool closedEyesWarning = false;
 
 void setup() {
-  Serial.begin(9600);           // Seri haberleşme başlatılır 
   pinMode(buzzerPin, OUTPUT);
+  digitalWrite(buzzerPin, LOW);
+  Serial.begin(9600);
 }
 
 void loop() {
-  if (Serial.available() > 0) {
-    char veri = Serial.read();
+  while (Serial.available() > 0) {
+    const char command = Serial.read();
 
-    if (veri == '1') {          // Yorgunluk/Uyku algılandı
-      if (!alarmCalıyor) {
-        digitalWrite(buzzerPin, HIGH);
-        alarmBaslangic = millis(); // Zamanı kaydet
-        alarmCalıyor = true;
-      }
-    } 
-    else if (veri == '0') {     // Sürücü uyandı / Gözler açıldı
+    if (command == '1' && !closedEyesWarning) {
+      closedEyesWarning = true;
+      alarmActive = true;
+      alarmStartedAt = millis();
+      digitalWrite(buzzerPin, HIGH);
+    } else if (command == '0' || command == '2') {
+      closedEyesWarning = false;
+      alarmActive = false;
       digitalWrite(buzzerPin, LOW);
-      alarmCalıyor = false;
     }
   }
 
-  // GÜVENLİK: Eğer yorgunluk devam etse bile alarm çok uzun sürdüyse sus
-  // (Veya tam tersi: Yorgunluk bittikten kısa bir süre sonra susması için)
-  if (alarmCalıyor && (millis() - alarmBaslangic >= maxSure)) {
+  if (alarmActive && millis() - alarmStartedAt >= alarmDurationMs) {
+    alarmActive = false;
     digitalWrite(buzzerPin, LOW);
-    alarmCalıyor = false; 
   }
 }

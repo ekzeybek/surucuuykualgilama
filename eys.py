@@ -1,123 +1,181 @@
-import serial
+import argparse
 import time
+from math import dist
+
 import cv2
 import mediapipe as mp
+import serial
 
-# --- Yapılandırma Parametreleri ---
 RESOLUTION = (800, 600)
 FPS_LIMIT = 18
-EAR_THRESHOLD = 0.25     # Göz kapatma eşiği
-COMMAND_DURATION = 1.5   # Alarmın ötmesi için gereken süre (saniye)
+EAR_THRESHOLD = 0.25
+COMMAND_DURATION = 1.5
+BAUD_RATE = 9600
+WINDOW_NAME = "AI-SAVES Driver Monitor"
 
-# MediaPipe Ayarları
-mp_face_mesh = mp.solutions.face_mesh
-face_mesh = mp_face_mesh.FaceMesh(
-    static_image_mode=False,
-    max_num_faces=1,
-    refine_landmarks=True,
-    min_detection_confidence=0.5,
-    min_tracking_confidence=0.5)
+LEFT_EYE_INDICES = (362, 385, 387, 263, 373, 380)
+RIGHT_EYE_INDICES = (33, 160, 158, 133, 153, 144)
 
-# Göz Landmark Indeksleri
-LEFT_EYE_INDICES = [362, 385, 387, 263, 373, 380]
-RIGHT_EYE_INDICES = [33, 160, 158, 133, 153, 144]
+NO_FACE = ("YUZ ALGILANAMADI", (160, 160, 160), b"0")
+AWAKE = ("DURUM: UYANIK", (0, 255, 0), b"0")
+CHECKING = ("GOZ KAPALI: SURE OLCULUYOR", (0, 215, 255), b"0")
+DROWSY = ("UYKU UYARISI: IKI GOZ KAPALI", (0, 0, 255), b"1")
+ONE_EYE = ("YORGUNLUK BELIRTISI: TEK GOZ KAPALI", (0, 165, 255), b"2")
+
 
 def calculate_ear(eye_points):
-    """EAR (Eye Aspect Ratio) hesaplama [cite: 17, 18]"""
-    # Dikey mesafeler
-    d1 = ((eye_points[1][0]-eye_points[5][0])**2 + (eye_points[1][1]-eye_points[5][1])**2)**0.5
-    d2 = ((eye_points[2][0]-eye_points[4][0])**2 + (eye_points[2][1]-eye_points[4][1])**2)**0.5
-    # Yatay mesafe
-    d3 = ((eye_points[0][0]-eye_points[3][0])**2 + (eye_points[0][1]-eye_points[3][1])**2)**0.5
-    return (d1 + d2) / (2.0 * d3)
+    """Gözün dikey açıklığını yatay genişliğine oranlar."""
+    width = dist(eye_points[0], eye_points[3])
+    if width == 0:
+        return None
+    height = dist(eye_points[1], eye_points[5]) + dist(eye_points[2], eye_points[4])
+    return height / (2 * width)
 
-# Video Başlat
-cap = cv2.VideoCapture(0)
-cap.set(cv2.CAP_PROP_FRAME_WIDTH, RESOLUTION[0])
-cap.set(cv2.CAP_PROP_FRAME_HEIGHT, RESOLUTION[1])
-cap.set(cv2.CAP_PROP_FPS, FPS_LIMIT)
 
-# Zaman Değişkenleri
-both_closed_start = None
-single_closed_start = None
-last_frame_time = 0
+class EyeState:
+    def __init__(self, threshold, closed_seconds):
+        self.threshold = threshold
+        self.closed_seconds = closed_seconds
+        self.closed_count = None
+        self.since = 0.0
 
-try:
-    arduino = serial.Serial('/dev/ttyUSB0', 9600) # USB portuna göre ttyACM0 da olabilir
-except:
+    def update(self, left_ear, right_ear, now):
+        if left_ear is None or right_ear is None:
+            self.closed_count = None
+            return NO_FACE
+
+        closed_count = int(left_ear < self.threshold) + int(right_ear < self.threshold)
+        if closed_count != self.closed_count:
+            self.closed_count = closed_count
+            self.since = now
+
+        elapsed = now - self.since
+        if closed_count == 2 and elapsed >= self.closed_seconds:
+            return DROWSY
+        if closed_count == 1 and elapsed >= self.closed_seconds * 1.5:
+            return ONE_EYE
+        if closed_count == 0:
+            return AWAKE
+        return CHECKING
+
+
+def eye_aspect_ratios(results):
+    if not results.multi_face_landmarks:
+        return None, None
+
+    landmarks = results.multi_face_landmarks[0].landmark
+    return tuple(
+        calculate_ear([(landmarks[index].x, landmarks[index].y) for index in indices])
+        for indices in (LEFT_EYE_INDICES, RIGHT_EYE_INDICES)
+    )
+
+
+def draw_status(frame, status, left_ear, right_ear):
+    message, color, _ = status
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    cv2.putText(frame, message, (20, 42), font, 0.75, color, 2)
+    if left_ear is not None and right_ear is not None:
+        reading = f"Sol EAR: {left_ear:.2f}   Sag EAR: {right_ear:.2f}"
+        cv2.putText(frame, reading, (20, 75), font, 0.6, (255, 255, 255), 2)
+
+
+def serial_command(arduino, command):
+    try:
+        arduino.write(command)
+    except serial.SerialException as error:
+        print(f"Arduino bağlantısı kesildi: {error}. Ekran uyarıları devam edecek.")
+        arduino.close()
+        return None
+    return arduino
+
+
+def run_monitor(args):
+    camera = cv2.VideoCapture(args.camera)
     arduino = None
-    print("Arduino takılı değil!")
+    window_opened = False
 
-while cap.isOpened():
-    current_time = time.time()
-    if (current_time - last_frame_time) < (1.0/FPS_LIMIT):
-        continue
-    last_frame_time = current_time
+    try:
+        if not camera.isOpened():
+            print(f"Kamera açılamadı (kamera numarası: {args.camera}).")
+            return 1
 
-    success, frame = cap.read()
-    if not success: break
+        camera.set(cv2.CAP_PROP_FRAME_WIDTH, RESOLUTION[0])
+        camera.set(cv2.CAP_PROP_FRAME_HEIGHT, RESOLUTION[1])
+        camera.set(cv2.CAP_PROP_FPS, FPS_LIMIT)
 
-    frame = cv2.flip(frame, 1)
-    frame = cv2.resize(frame, RESOLUTION)
-    rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-    results = face_mesh.process(rgb_frame)
-    
-    status_msg = "DURUM: UYANIK"
-    msg_color = (0, 255, 0) # Yeşil
+        if not args.no_arduino:
+            try:
+                arduino = serial.Serial(args.port, BAUD_RATE, write_timeout=0.2)
+            except serial.SerialException as error:
+                print(f"Arduino portu açılamadı ({args.port}): {error}. Ekran uyarıları devam edecek.")
+            else:
+                # USB seri bağlantısı bazı kartları yeniden başlatır.
+                time.sleep(2)
 
-    if results.multi_face_landmarks:
-        landmarks = results.multi_face_landmarks[0].landmark
+        eye_state = EyeState(args.ear_threshold, args.closed_seconds)
+        last_command = None
+        next_frame = time.monotonic()
 
-        # Göz noktalarını çek
-        left_eye = [(landmarks[i].x, landmarks[i].y) for i in RIGHT_EYE_INDICES]
-        right_eye = [(landmarks[i].x, landmarks[i].y) for i in LEFT_EYE_INDICES]
-        
-        ear_left = calculate_ear(left_eye)
-        ear_right = calculate_ear(right_eye)
+        with mp.solutions.face_mesh.FaceMesh(
+            max_num_faces=1,
+            refine_landmarks=True,
+            min_detection_confidence=0.5,
+            min_tracking_confidence=0.5,
+        ) as face_mesh:
+            while True:
+                time.sleep(max(0, next_frame - time.monotonic()))
+                next_frame = time.monotonic() + 1 / FPS_LIMIT
 
-        # Göz durumları
-        left_is_closed = ear_left < EAR_THRESHOLD
-        right_is_closed = ear_right < EAR_THRESHOLD
+                success, frame = camera.read()
+                if not success:
+                    print("Kameradan görüntü alınamadı.")
+                    return 1
 
-        # --- YORGUNLUK ANALİZ MANTIĞI ---
-        # 1. Her iki göz kapalıysa (TAM UYKU)
-        if left_is_closed and right_is_closed:
-            if both_closed_start is None:
-                both_closed_start = current_time
-            elif current_time - both_closed_start >= COMMAND_DURATION:
-                status_msg = "TEHLIKE: UYKU TESPIT EDILDI!"
-                msg_color = (0, 0, 255) # Kırmızı
-                if arduino: arduino.write(b'1') # Alarm sinyali
-        else:
-            both_closed_start = None
+                frame = cv2.resize(cv2.flip(frame, 1), RESOLUTION)
+                rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                left_ear, right_ear = eye_aspect_ratios(face_mesh.process(rgb_frame))
+                status = eye_state.update(left_ear, right_ear, time.monotonic())
 
-        # 2. Sadece biri kapalıysa veya genel yorgunluk (UZUN SÜRELİ TEK GÖZ)
-        if (left_is_closed or right_is_closed) and not (left_is_closed and right_is_closed):
-            if single_closed_start is None:
-                single_closed_start = current_time
-            elif current_time - single_closed_start >= (COMMAND_DURATION * 1.5):
-                status_msg = "YORGUNLUK BELIRTISI!"
-                msg_color = (0, 165, 255) # Turuncu
-                if arduino: arduino.write(b'2') # Uyarı sinyali
-        else:
-            single_closed_start = None
+                command = status[2]
+                if arduino is not None and command != last_command:
+                    arduino = serial_command(arduino, command)
+                    last_command = command
 
-        # Gözler açıldığında Arduino'yu sustur (opsiyonel)
-        if not left_is_closed and not right_is_closed:
-            if arduino: arduino.write(b'0')
+                draw_status(frame, status, left_ear, right_ear)
+                cv2.imshow(WINDOW_NAME, frame)
+                window_opened = True
+                key = cv2.waitKey(1) & 0xFF
+                if key in (ord("q"), 27) or cv2.getWindowProperty(WINDOW_NAME, cv2.WND_PROP_VISIBLE) < 1:
+                    return 0
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        if arduino is not None:
+            arduino = serial_command(arduino, b"0")
+            if arduino is not None:
+                arduino.close()
+        camera.release()
+        if window_opened:
+            cv2.destroyAllWindows()
 
-        # Bilgi Ekranı (Üst Kısım)
-        cv2.putText(frame, f"L: {ear_left:.2f}", (RESOLUTION[0]-150, 30), 
-                   cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255,255,255), 2)
-        cv2.putText(frame, f"R: {ear_right:.2f}", (RESOLUTION[0]-150, 60), 
-                   cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255,255,255), 2)
 
-        # Ana Uyarı Mesajı (Sol Üst)
-        cv2.putText(frame, status_msg, (20, 50), 
-                   cv2.FONT_HERSHEY_SIMPLEX, 0.9, msg_color, 3)
+def parse_args():
+    parser = argparse.ArgumentParser(description="Web kamerayla göz kapanmasını izleyen AI-SAVES prototipi.")
+    parser.add_argument("--camera", type=int, default=0, help="Kamera numarası (varsayılan: 0).")
+    ports = parser.add_mutually_exclusive_group()
+    ports.add_argument("--port", default="/dev/ttyUSB0", help="Arduino seri portu (varsayılan: /dev/ttyUSB0).")
+    ports.add_argument("--no-arduino", action="store_true", help="Seri bağlantı olmadan çalıştır.")
+    parser.add_argument("--ear-threshold", type=float, default=EAR_THRESHOLD, help="Göz kapanma eşiği (varsayılan: 0.25).")
+    parser.add_argument("--closed-seconds", type=float, default=COMMAND_DURATION, help="İki göz için uyarı süresi (varsayılan: 1.5 sn).")
+    args = parser.parse_args()
+    if args.camera < 0:
+        parser.error("--camera sıfır veya daha büyük olmalı.")
+    if not 0 < args.ear_threshold < 1:
+        parser.error("--ear-threshold 0 ile 1 arasında olmalı.")
+    if not 0 < args.closed_seconds < float("inf"):
+        parser.error("--closed-seconds pozitif ve sonlu olmalı.")
+    return args
 
-    cv2.imshow('AI-VET Driver Monitor', frame)                                                                                                                                       
-    if cv2.waitKey(1) & 0xFF == ord('q'): break
 
-cap.release()
-cv2.destroyAllWindows()
+if __name__ == "__main__":
+    raise SystemExit(run_monitor(parse_args()))
